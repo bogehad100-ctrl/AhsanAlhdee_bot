@@ -246,7 +246,9 @@ HELP = (
     "مثل: <code>الطهور شطر الإيمان</code>\n"
     "• أعرض لك أقرب حديث أولًا، وزر <b>«حديث آخر من النتائج»</b> "
     "يتنقّل بين بقية النتائج.\n"
-    "• كلمات بحثك تظهر <b>سميكة</b> داخل المتن لتصل إليها عينك بسرعة.\n\n"
+    "• كلمات بحثك تظهر <b>سميكة</b> داخل المتن لتصل إليها عينك بسرعة.\n"
+    "• للبحث برقم الحديث في الصحيحين يكفي أن تكتب: "
+    "<code>مسلم 5</code> أو <code>البخاري 1</code>\n\n"
     "⌨️ <b>اختصارات:</b>\n"
     "/today — حديث اليوم\n"
     "/bukhari 1 — حديث برقمه في صحيح البخاري\n"
@@ -258,9 +260,11 @@ HELP = (
 BYNUM = (
     "🔢 <b>البحث برقم الحديث</b>\n"
     f"{SEP}\n"
-    "اكتب الأمر ثم رقم الحديث:\n"
-    "• <code>/bukhari 1</code> — الحديث رقم 1 في صحيح البخاري\n"
-    "• <code>/muslim 1</code> — الحديث رقم 1 في صحيح مسلم\n\n"
+    "يكفي أن تكتب اسم الكتاب ثم الرقم:\n"
+    "• <code>مسلم 5</code> — الحديث رقم 5 في صحيح مسلم\n"
+    "• <code>البخاري 1</code> — الحديث رقم 1 في صحيح البخاري\n\n"
+    "وتصلح صيغ أخرى أيضًا، مثل: <code>مسلم - 5</code>، "
+    "<code>صحيح مسلم رقم 5</code>، <code>/muslim 5</code>\n\n"
     "أو جرّب مثالًا جاهزًا 👇"
 )
 
@@ -318,10 +322,30 @@ def by_number(slug: str, num: int):
                  "تأكد من الرقم وجرّب من جديد، مثل: <code>/bukhari 1</code>")
 
 
+_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_BYNUM_RE = re.compile(
+    r"^(?:صحيح\s+)?(البخاري|بخاري|مسلم)"
+    r"(?:\s*[-–—:#]?\s*(?:رقم)?\s*[-–—:#]?\s*)(\d+)$")
+
+
+def parse_by_number(text: str):
+    """يفهم صيغ البحث برقم الطبيعية: «مسلم 5»، «مسلم - 5»، «صحيح مسلم رقم ٥»...
+
+    يعيد (slug, num) أو None إن لم تكن الرسالة بحثًا برقم.
+    """
+    t = DIACRITICS.sub("", (text or "").strip()).translate(_DIGITS)
+    t = re.sub(r"\s+", " ", t)
+    m = _BYNUM_RE.match(t)
+    if not m:
+        return None
+    slug = "muslim" if m.group(1) == "مسلم" else "bukhari"
+    return slug, int(m.group(2))
+
+
 def handle(text: str, chat_id=None):
     """يعيد dict فيه text وreply_markup (HTML)."""
     text = (text or "").strip()
-    low = text.lower()
+    low = text.lower().translate(_DIGITS)
     if low.startswith("/start") or low.startswith("/menu"):
         return {"text": WELCOME, "reply_markup": welcome_kb()}
     if low.startswith("/help"):
@@ -340,6 +364,9 @@ def handle(text: str, chat_id=None):
     if text.startswith("/"):
         return _resp("🤔 لم أعرف هذا الأمر.\nاكتب كلمات من الحديث للبحث، "
                      "أو /help لعرض الطرق والاختصارات.")
+    bynum = parse_by_number(text)
+    if bynum:
+        return by_number(*bynum)
     if len(normalize(text)) < 3:
         return _resp("✍️ اكتب كلمات من الحديث أطول قليلًا لأبحث لك، "
                      "مثل: <code>إنما الأعمال بالنيات</code>")
