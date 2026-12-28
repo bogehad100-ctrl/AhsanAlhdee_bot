@@ -9,6 +9,7 @@
 التوكن من متغير البيئة TELEGRAM_BOT_TOKEN.
 """
 import hashlib
+import html
 import json
 import os
 import re
@@ -139,65 +140,247 @@ def save_cache(cache):
         pass
 
 
-def format_hadith(h):
-    return f"{h['arabic']}\n\n📚 {h['book']} — حديث رقم {h['num']}"
+# ---------- واجهة العرض (HTML تيليغرام) ----------
+
+SEP = "─" * 18
+SESSIONS = {}  # chat_id -> {"results": [...], "idx": int, "query": str}
 
 
-def answer_search(query: str) -> str:
-    cache = load_cache()
-    key = hashlib.sha1(normalize(query).encode()).hexdigest()
-    if key in cache:
-        return cache[key]
+def _variants(word: str):
+    """صور الكلمة للمطابقة: كما هي، وبدون «ال» أو واو العطف."""
+    out = {word}
+    if word.startswith("ال") and len(word) > 4:
+        out.add(word[2:])
+    if word.startswith("و") and len(word) > 3:
+        out.add(word[1:])
+        if word[1:].startswith("ال") and len(word) > 5:
+            out.add(word[3:])
+    return out
+
+
+def highlight(text: str, query: str = "") -> str:
+    """إبراز كلمات البحث داخل المتن بخط سميك، مع escape آمن.
+
+    المطابقة على الصورة المطبّعة (بلا تشكيل وهمزات موحّدة) لكل كلمة
+    على حدة، فيبقى التشكيل الأصلي كما هو داخل النص المعروض.
+    """
+    qwords = set()
+    for w in normalize(query).split():
+        if len(w) > 2:
+            qwords |= _variants(w)
+    if not qwords:
+        return html.escape(text)
+    parts = []
+    for token in re.split(r"(\s+)", text):
+        if not token or token.isspace():
+            parts.append(token)
+            continue
+        core = normalize(token)
+        hit = bool(core) and bool(_variants(core) & qwords)
+        if not hit and core:
+            # مطابقة جزئية: كلمة البحث داخل الكلمة أو العكس (لواحق/سوابق)
+            hit = len(core) >= 4 and any(len(q) >= 4 and (q in core or core in q) for q in qwords)
+        esc = html.escape(token)
+        parts.append(f"<b>{esc}</b>" if hit else esc)
+    return "".join(parts)
+
+
+def format_hadith(h, query: str = "", header: str = "") -> str:
+    matn = h["arabic"]
+    if len(matn) > 3200:
+        matn = matn[:3200].rsplit(" ", 1)[0] + " …"
+    lines = []
+    if header:
+        lines.append(header)
+        lines.append("")
+    lines.append(f"📚 <b>{html.escape(h['book'])} — حديث رقم {h['num']}</b>")
+    lines.append("")
+    lines.append(f"<blockquote>{highlight(matn, query)}</blockquote>")
+    lines.append(SEP)
+    lines.append(f"🔖 <i>المصدر: {html.escape(h['book'])}، رقم {h['num']}</i>")
+    return "\n".join(lines)
+
+
+def _btn(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def kb(rows):
+    return json.dumps({"inline_keyboard": rows}, ensure_ascii=False)
+
+
+def welcome_kb():
+    return kb([
+        [_btn("🌿 حديث اليوم", "today"), _btn("🔎 طريقة البحث", "help")],
+        [_btn("📚 الكتب التسعة", "books"), _btn("🔢 بحث برقم الحديث", "bynum")],
+    ])
+
+
+def result_kb(has_next: bool):
+    rows = []
+    if has_next:
+        rows.append([_btn("⏭️ حديث آخر من النتائج", "next")])
+    rows.append([_btn("🌿 حديث اليوم", "today"), _btn("🏠 القائمة الرئيسية", "menu")])
+    return kb(rows)
+
+
+def back_kb():
+    return kb([[_btn("🌿 حديث اليوم", "today"), _btn("🏠 القائمة الرئيسية", "menu")]])
+
+
+WELCOME = (
+    "🌿 <b>أحسن الهدي</b> 🌿\n"
+    "<i>بوت الباحث الحديثي — من قناة أحسن الحديث</i>\n"
+    f"{SEP}\n"
+    "السلام عليكم ورحمة الله وبركاته، وأهلًا بك.\n\n"
+    "🔎 <b>اكتب كلمات من الحديث</b> وسأبحث لك عنه في الكتب التسعة "
+    "وأعرضه مع مصدره ورقمه، وأبرز كلمات بحثك داخل متنه.\n\n"
+    "مثال: <code>إنما الأعمال بالنيات</code>\n\n"
+    "أو اختر من الأزرار تحت 👇"
+)
+
+HELP = (
+    "🔎 <b>طريقة البحث</b>\n"
+    f"{SEP}\n"
+    "• اكتب <b>كلمات من متن الحديث</b> كما تذكرها، ولو بلا تشكيل، "
+    "مثل: <code>الطهور شطر الإيمان</code>\n"
+    "• أعرض لك أقرب حديث أولًا، وزر <b>«حديث آخر من النتائج»</b> "
+    "يتنقّل بين بقية النتائج.\n"
+    "• كلمات بحثك تظهر <b>سميكة</b> داخل المتن لتصل إليها عينك بسرعة.\n\n"
+    "⌨️ <b>اختصارات:</b>\n"
+    "/today — حديث اليوم\n"
+    "/bukhari 1 — حديث برقمه في صحيح البخاري\n"
+    "/muslim 1 — حديث برقمه في صحيح مسلم\n"
+    "/books — الكتب التسعة\n"
+    "/help — هذه المساعدة"
+)
+
+BYNUM = (
+    "🔢 <b>البحث برقم الحديث</b>\n"
+    f"{SEP}\n"
+    "اكتب الأمر ثم رقم الحديث:\n"
+    "• <code>/bukhari 1</code> — الحديث رقم 1 في صحيح البخاري\n"
+    "• <code>/muslim 1</code> — الحديث رقم 1 في صحيح مسلم\n\n"
+    "أو جرّب مثالًا جاهزًا 👇"
+)
+
+
+def books_text() -> str:
+    counts = {}
+    for h in HADITHS:
+        counts[h["slug"]] = counts.get(h["slug"], 0) + 1
+    lines = ["📚 <b>الكتب التسعة</b>", SEP,
+             "يبحث البوت في هذه الكتب كلها معًا، ويقدّم الصحيحين عند التساوي:", ""]
+    for slug, name in BOOKS.items():
+        n = counts.get(slug, 0)
+        lines.append(f"• <b>{name}</b>" + (f" — {n:,} حديثًا" if n else ""))
+    lines += ["", "اكتب كلمات من الحديث للبحث فيها كلها 🔎"]
+    return "\n".join(lines)
+
+
+def _resp(text, markup=None):
+    return {"text": text, "reply_markup": markup or back_kb()}
+
+
+def search_response(query: str, chat_id=None):
     dorar = search_dorar(query)
     if dorar:
-        ans = "🔎 من الدرر السنية:\n\n" + dorar
-    else:
-        results = search_local(query)
-        if not results:
-            ans = "لم أجد حديثًا مطابقًا. جرّب كلمات من متن الحديث، مثل: إنما الأعمال بالنيات"
-        else:
-            ans = "\n\n— — —\n\n".join(format_hadith(h) for h in results)
-    cache[key] = ans
-    save_cache(cache)
-    return ans
+        body = highlight(dorar[:3200], query)
+        return _resp(f"🔎 <b>نتائج البحث عن:</b> {html.escape(query)}\n{SEP}\n\n{body}\n\n{SEP}\n"
+                     "🔖 <i>المصدر: الدرر السنية</i>")
+    results = search_local(query)
+    if not results:
+        return _resp(
+            "🤔 لم أجد حديثًا مطابقًا لكلماتك.\n\n"
+            "جرّب كلمات أخرى من متن الحديث، أو قلّل الكلمات، مثل:\n"
+            "<code>إنما الأعمال بالنيات</code>\n"
+            "<code>من غدا إلى المسجد</code>")
+    if chat_id is not None:
+        SESSIONS[chat_id] = {"results": results, "idx": 0, "query": query}
+    header = f"🔎 <b>أقرب نتيجة لبحثك:</b> {html.escape(query)}"
+    if len(results) > 1:
+        header += f"\n<i>(النتيجة 1 من {len(results)} — زر «حديث آخر» للبقية)</i>"
+    return {"text": format_hadith(results[0], query, header),
+            "reply_markup": result_kb(len(results) > 1)}
 
 
-def hadith_of_day() -> str:
+def hadith_of_day():
     pool = [h for h in HADITHS if h["slug"] in ("bukhari", "muslim") and 200 < len(h["arabic"]) < 900]
     idx = int(hashlib.sha1(date.today().isoformat().encode()).hexdigest(), 16) % len(pool)
-    return "🌿 حديث اليوم\n\n" + format_hadith(pool[idx])
+    return _resp(format_hadith(pool[idx], header="🌿 <b>حديث اليوم</b>"))
 
 
 def by_number(slug: str, num: int):
     for h in HADITHS:
         if h["slug"] == slug and h["num"] == num:
-            return format_hadith(h)
-    return f"لم أجد الحديث رقم {num} في {BOOKS[slug]}."
+            return _resp(format_hadith(h))
+    return _resp(f"🤔 لم أجد الحديث رقم {num} في {BOOKS[slug]}.\n"
+                 "تأكد من الرقم وجرّب من جديد، مثل: <code>/bukhari 1</code>")
 
 
-WELCOME = (
-    "السلام عليكم ورحمة الله وبركاته 🌿\n"
-    "أهلًا بك في بوت «أحسن الهدي» من قناة أحسن الحديث.\n\n"
-    "اكتب كلمات من الحديث وسأبحث لك عنه مع مصدره ورقمه.\n"
-    "الأوامر:\n"
-    "/today — حديث اليوم\n"
-    "/bukhari 1 — حديث برقمه في صحيح البخاري\n"
-    "/muslim 1 — حديث برقمه في صحيح مسلم"
-)
-
-
-def handle(text: str) -> str:
+def handle(text: str, chat_id=None):
+    """يعيد dict فيه text وreply_markup (HTML)."""
     text = (text or "").strip()
-    if text.startswith("/start") or text.startswith("/help"):
-        return WELCOME
-    if text.startswith("/today"):
+    low = text.lower()
+    if low.startswith("/start") or low.startswith("/menu"):
+        return {"text": WELCOME, "reply_markup": welcome_kb()}
+    if low.startswith("/help"):
+        return _resp(HELP)
+    if low.startswith("/today"):
         return hadith_of_day()
-    m = re.match(r"/(bukhari|muslim)\s+(\d+)", text)
+    if low.startswith("/books"):
+        return _resp(books_text())
+    m = re.match(r"/(bukhari|muslim)(?:@\w+)?\s+(\d+)", low)
     if m:
         return by_number(m.group(1), int(m.group(2)))
+    if re.match(r"/(bukhari|muslim)\b", low):
+        return {"text": BYNUM, "reply_markup": kb([
+            [_btn("📖 البخاري 1", "bukhari:1"), _btn("📖 مسلم 1", "muslim:1")],
+            [_btn("🏠 القائمة الرئيسية", "menu")]])}
     if text.startswith("/"):
-        return WELCOME
-    return answer_search(text)
+        return _resp("🤔 لم أعرف هذا الأمر.\nاكتب كلمات من الحديث للبحث، "
+                     "أو /help لعرض الطرق والاختصارات.")
+    if len(normalize(text)) < 3:
+        return _resp("✍️ اكتب كلمات من الحديث أطول قليلًا لأبحث لك، "
+                     "مثل: <code>إنما الأعمال بالنيات</code>")
+    return search_response(text, chat_id)
+
+
+def handle_callback(data: str, chat_id=None):
+    if data == "menu":
+        return {"text": WELCOME, "reply_markup": welcome_kb()}
+    if data == "today":
+        return hadith_of_day()
+    if data == "help":
+        return _resp(HELP)
+    if data == "books":
+        return _resp(books_text())
+    if data == "bynum":
+        return handle("/bukhari", chat_id)
+    m = re.match(r"(bukhari|muslim):(\d+)$", data or "")
+    if m:
+        return by_number(m.group(1), int(m.group(2)))
+    if data == "next":
+        sess = SESSIONS.get(chat_id)
+        if not sess or len(sess["results"]) < 2:
+            return _resp("انتهت نتائج هذا البحث. اكتب كلمات جديدة لأبحث لك من جديد 🔎")
+        sess["idx"] = (sess["idx"] + 1) % len(sess["results"])
+        h = sess["results"][sess["idx"]]
+        header = (f"🔎 <b>نتيجة أخرى لبحثك:</b> {html.escape(sess['query'])}\n"
+                  f"<i>(النتيجة {sess['idx'] + 1} من {len(sess['results'])})</i>")
+        return {"text": format_hadith(h, sess["query"], header),
+                "reply_markup": result_kb(True)}
+    return {"text": WELCOME, "reply_markup": welcome_kb()}
+
+
+COMMANDS = [
+    {"command": "start", "description": "🏠 القائمة الرئيسية"},
+    {"command": "today", "description": "🌿 حديث اليوم"},
+    {"command": "bukhari", "description": "📖 حديث برقمه في البخاري: /bukhari 1"},
+    {"command": "muslim", "description": "📖 حديث برقمه في مسلم: /muslim 1"},
+    {"command": "books", "description": "📚 الكتب التسعة"},
+    {"command": "help", "description": "🔎 طريقة البحث والاختصارات"},
+]
 
 
 def tg(method, **params):
@@ -207,10 +390,55 @@ def tg(method, **params):
         return json.loads(r.read().decode())
 
 
+def setup_commands():
+    try:
+        tg("setMyCommands", commands=json.dumps(COMMANDS, ensure_ascii=False))
+        print("سُجّلت أوامر البوت المختصرة", flush=True)
+    except Exception as e:
+        print("تعذّر تسجيل الأوامر:", e, flush=True)
+
+
+def _send(chat_id, resp):
+    tg("sendMessage", chat_id=chat_id, text=resp["text"][:4000],
+       parse_mode="HTML", reply_markup=resp["reply_markup"],
+       disable_web_page_preview="true")
+
+
+def process_update(u):
+    cb = u.get("callback_query")
+    if cb:
+        chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+        msg_id = (cb.get("message") or {}).get("message_id")
+        try:
+            tg("answerCallbackQuery", callback_query_id=cb["id"])
+        except Exception:
+            pass
+        if not chat_id:
+            return
+        resp = handle_callback(cb.get("data") or "", chat_id)
+        try:
+            tg("editMessageText", chat_id=chat_id, message_id=msg_id,
+               text=resp["text"][:4000], parse_mode="HTML",
+               reply_markup=resp["reply_markup"], disable_web_page_preview="true")
+        except Exception:
+            _send(chat_id, resp)
+        return
+    msg = u.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    if chat_id and msg.get("text"):
+        if not msg["text"].strip().startswith("/"):
+            try:
+                tg("sendChatAction", chat_id=chat_id, action="typing")
+            except Exception:
+                pass
+        _send(chat_id, handle(msg["text"], chat_id))
+
+
 def main():
     if not TOKEN:
         sys.exit("عيّن متغير البيئة TELEGRAM_BOT_TOKEN أولًا (انظر README).")
     load()
+    setup_commands()
     offset = 0
     print("البوت يعمل...", flush=True)
     while True:
@@ -218,10 +446,7 @@ def main():
             updates = tg("getUpdates", offset=offset, timeout=60).get("result", [])
             for u in updates:
                 offset = u["update_id"] + 1
-                msg = u.get("message") or {}
-                chat_id = (msg.get("chat") or {}).get("id")
-                if chat_id and msg.get("text"):
-                    tg("sendMessage", chat_id=chat_id, text=handle(msg["text"])[:4000])
+                process_update(u)
         except Exception as e:
             print("خطأ مؤقت:", e, flush=True)
             time.sleep(5)

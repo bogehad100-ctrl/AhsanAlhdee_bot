@@ -47,6 +47,7 @@ def run_bot():
               "صفحة الصحة تعمل والبوت متوقف حتى يضاف المتغير.", flush=True)
         return
     bot.load()
+    bot.setup_commands()
     offset = 0
     print("البوت يعمل (polling)...", flush=True)
     while True:
@@ -54,11 +55,7 @@ def run_bot():
             updates = bot.tg("getUpdates", offset=offset, timeout=60).get("result", [])
             for u in updates:
                 offset = u["update_id"] + 1
-                msg = u.get("message") or {}
-                chat_id = (msg.get("chat") or {}).get("id")
-                if chat_id and msg.get("text"):
-                    bot.tg("sendMessage", chat_id=chat_id,
-                           text=bot.handle(msg["text"])[:4000])
+                bot.process_update(u)
         except Exception as e:
             print("خطأ مؤقت:", e, flush=True)
             time.sleep(5)
